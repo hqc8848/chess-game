@@ -1672,6 +1672,7 @@ def selftest():
     pygame.display.flip()
 
     # 终局文案随语言刷新
+    set_text("zh")
     gl = Game()
     for mv in ["f3", "e5", "g4", "Qh4"]:
         m, _ = gl.parse_input(mv)

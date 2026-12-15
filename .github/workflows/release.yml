@@ -8,117 +8,193 @@ on:
 permissions:
   contents: write
 
+env:
+  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('dev.{0}', github.run_number) }}
+
 jobs:
   build:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: windows-x64, os: windows-latest,   arch: x64, py: "3.12" }
-          - { name: windows-x86, os: windows-latest,   arch: x86, py: "3.12" }
-          - { name: linux-x64,   os: ubuntu-22.04,     arch: "",  py: "3.12" }
-          - { name: linux-arm64, os: ubuntu-24.04-arm, arch: "",  py: "3.12" }
-          - { name: macos-arm64, os: macos-14,         arch: "",  py: "3.12" }
-    defaults:
-      run:
-        shell: bash
+          - target: windows-x86_64
+            os: windows-latest
+            expected_arch: AMD64
+            ext: .exe
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            expected_arch: x86_64
+            ext: ""
+          - target: linux-aarch64
+            os: ubuntu-24.04-arm
+            expected_arch: aarch64
+            ext: ""
+          - target: macos-arm64
+            os: macos-15
+            expected_arch: arm64
+            ext: ""
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python (x86/x64)
-        if: matrix.arch != ''
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.py }}
-          architecture: ${{ matrix.arch }}
+      - name: Assert native runner architecture
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          runner_os="${RUNNER_OS:?}"
+          uname_arch="$(uname -m)"
+          echo "Runner: OS=$runner_os arch=$uname_arch RUNNER_ARCH=${RUNNER_ARCH:-} PROCESSOR_ARCHITECTURE=${PROCESSOR_ARCHITECTURE:-}"
+          case "$TARGET" in
+            windows-x86_64)
+              test "$runner_os" = "Windows"
+              test "${RUNNER_ARCH:-}" = "X64"
+              test "${PROCESSOR_ARCHITECTURE:-}" = "AMD64"
+              test "$uname_arch" = "x86_64"
+              ;;
+            linux-x86_64)
+              test "$runner_os" = "Linux"
+              test "${RUNNER_ARCH:-}" = "X64"
+              test "$uname_arch" = "x86_64"
+              ;;
+            linux-aarch64)
+              test "$runner_os" = "Linux"
+              test "${RUNNER_ARCH:-}" = "ARM64"
+              test "$uname_arch" = "aarch64"
+              ;;
+            macos-arm64)
+              test "$runner_os" = "macOS"
+              test "${RUNNER_ARCH:-}" = "ARM64"
+              test "$uname_arch" = "arm64"
+              ;;
+            *)
+              echo "Unknown target: $TARGET" >&2
+              exit 1
+              ;;
+          esac
 
-      - name: Set up Python (native arch)
-        if: matrix.arch == ''
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.py }}
+          python-version: "3.12"
+
+      - name: Assert native Python architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
+        run: |
+          python - <<'PY'
+          import os, platform, sys
+          expected = os.environ["EXPECTED_ARCH"]
+          actual = platform.machine()
+          assert actual == expected, f"Expected {expected}, got {actual}"
+          print(f"Python {sys.version.split()[0]}: {actual}")
+          PY
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller
+        run: python -m pip install -r requirements.txt pyinstaller
 
-      - name: Self-test (from source)
+      - name: Self-test from source
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
         run: python chess_game.py --selftest
 
       - name: Build with PyInstaller
+        run: python -m PyInstaller --noconfirm --onefile --clean --name chess-game chess_game.py
+
+      - name: Collect and verify target binary
         run: |
-          set -eux
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            python -m PyInstaller --noconfirm --clean --windowed --name chess-game chess_game.py
-          elif [ "$RUNNER_OS" = "Windows" ]; then
-            python -m PyInstaller --noconfirm --clean --onefile --noconsole --name chess-game chess_game.py
+          set -euo pipefail
+          asset="chess-game-${VERSION}-${{ matrix.target }}${{ matrix.ext }}"
+          mkdir -p release-files
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            mv "dist/chess-game.exe" "release-files/$asset"
           else
-            python -m PyInstaller --noconfirm --clean --onefile --name chess-game chess_game.py
+            mv "dist/chess-game" "release-files/$asset"
+            chmod +x "release-files/$asset"
           fi
+          python .github/verify_binary.py "release-files/$asset" "${{ matrix.target }}"
+          echo "ASSET=$asset" >> "$GITHUB_ENV"
 
-      - name: Self-test (packaged binary)
+      - name: Self-test packaged binary
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: ./release-files/${ASSET} --selftest
+
+      - name: Generate SHA-256
         run: |
-          set -eux
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
-              ./dist/chess-game.app/Contents/MacOS/chess-game --selftest
-          elif [ "$RUNNER_OS" = "Windows" ]; then
-            SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./dist/chess-game.exe --selftest
-          else
-            SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy ./dist/chess-game --selftest
-          fi
+          set -euo pipefail
+          python -c 'import hashlib, pathlib, sys; p = pathlib.Path(sys.argv[1]); print(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}")' "release-files/${ASSET}" > "release-files/${{ matrix.target }}.sha256"
+          cat "release-files/${{ matrix.target }}.sha256"
 
-      - name: Package
-        run: |
-          set -eux
-          mkdir -p out
-          name="chess-game-${{ matrix.name }}"
-          case "$RUNNER_OS" in
-            macOS)
-              ditto -c -k --sequesterRsrc --keepParent dist/chess-game.app "out/$name.zip"
-              ;;
-            Windows)
-              python -c "import shutil,sys; shutil.make_archive(sys.argv[1],'zip','dist','chess-game.exe')" "out/$name"
-              ;;
-            *)
-              tar -C dist -czf "out/$name.tar.gz" chess-game
-              ;;
-          esac
-          ls -lh out
-
-      - name: Upload artifact
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
-          path: out/*
+          name: build-${{ matrix.target }}
+          path: |
+            release-files/chess-game-${{ env.VERSION }}-${{ matrix.target }}${{ matrix.ext }}
+            release-files/${{ matrix.target }}.sha256
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 1
 
   release:
-    name: Publish release
+    name: Publish GitHub Release
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
-          path: out
+          pattern: build-*
+          path: release-files
           merge-multiple: true
 
-      - name: Create / update GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Assemble and verify SHA256SUMS.txt
         run: |
-          set -eux
-          ls -lh out
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" out/* --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" out/* \
-              --title "Chess $GITHUB_REF_NAME" \
-              --notes-file .github/release-notes.md
-          fi
+          set -euo pipefail
+          cd release-files
+          find . -maxdepth 1 -name '*.sha256' -print0 | sort -z | xargs -0 cat > SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt | tr -d ' ')" -eq 4
+          sha256sum --check --strict SHA256SUMS.txt
+          rm -f -- *.sha256
+          ls -lh
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Chess ${{ env.VERSION }}
+          body: |
+            ## 版本
+
+            `${{ env.VERSION }}`
+
+            ## 平台
+
+            | 平台 | 资产 |
+            | --- | --- |
+            | Windows x86_64 | `chess-game-${{ env.VERSION }}-windows-x86_64.exe` |
+            | Linux x86_64 | `chess-game-${{ env.VERSION }}-linux-x86_64` |
+            | Linux arm64 (aarch64) | `chess-game-${{ env.VERSION }}-linux-aarch64` |
+            | macOS arm64 (Apple Silicon) | `chess-game-${{ env.VERSION }}-macos-arm64` |
+            | 校验和 | `SHA256SUMS.txt` |
+
+            ## 构建方式
+
+            GitHub Actions 原生 runner 矩阵构建：`windows-latest` (AMD64)、`ubuntu-24.04` (x86_64)、
+            `ubuntu-24.04-arm` (aarch64)、`macos-15` (arm64)。每个 job 先断言 runner 与 Python 架构，
+            再用 Python 3.12、`pyinstaller --onefile --clean --name chess-game chess_game.py` 构建，
+            并对源码和打包产物运行 `--selftest`，最后校验二进制架构与 SHA-256。
+
+            下载后校验：`sha256sum -c SHA256SUMS.txt`（macOS 可用 `shasum -a 256 -c SHA256SUMS.txt`）。
+          files: |
+            release-files/chess-game-${{ env.VERSION }}-windows-x86_64.exe
+            release-files/chess-game-${{ env.VERSION }}-linux-x86_64
+            release-files/chess-game-${{ env.VERSION }}-linux-aarch64
+            release-files/chess-game-${{ env.VERSION }}-macos-arm64
+            release-files/SHA256SUMS.txt
+          fail_on_unmatched_files: true
